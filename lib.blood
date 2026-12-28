@@ -1,0 +1,166 @@
+namespace disenchanter
+
+// Entry points and packets. The client says which slots to use; the server does the rest.
+
+const EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+pub const PKT_OPEN: u8 = 1u8
+pub const PKT_ANSWER: u8 = 2u8
+pub const PKT_USE: u8 = 3u8
+
+pub fn channel() -> u64 {
+    marrow.channel_hash("disenchanter:table")
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<Client>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<Client>>(|| client_new())
+}
+
+pub fn use_packet(c: Client) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.new()
+    w.push_u8(PKT_USE)
+    w.push_i32_le(c.dim)
+    w.push_i32_le(c.x)
+    w.push_i32_le(c.y)
+    w.push_i32_le(c.z)
+    w.push_u8(c.item)
+    w.push_u8(c.book)
+    w.push_u8(c.cat)
+    w.into_vec()
+}
+
+pub fn open_packet(rules: Rules, dim: i32, x: i32, y: i32, z: i32) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.new()
+    w.push_u8(PKT_OPEN)
+    w.push_i32_le(dim)
+    w.push_i32_le(x)
+    w.push_i32_le(y)
+    w.push_i32_le(z)
+    w.push_u8(if rules.without { 1u8 } else { 0u8 })
+    for i in 0u64..CATALYSTS {
+        w.push_u8(rules.need[i])
+    }
+    w.into_vec()
+}
+
+/// Right-click opens the screen.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    // The game skips a block's own right-click while the player sneaks with an item.
+    if (sneaking && ev.item_hash != 0u64) || !at_table(ev.player_id, ev.dim, ev.x, ev.y, ev.z) {
+        return
+    }
+    marrow.Core.cancel_event()
+    if ev.hand != 0u8 {
+        return
+    }
+    let packet: Vec<u8> = open_packet(read_rules(), ev.dim, ev.x, ev.y, ev.z)
+    if marrow.Net.send_player(ev.player_id, channel(), packet.view_of()) {
+        let _opened: bool = marrow.WorldWrite.open_screen(ev.player_id, SCREEN, ev.dim, ev.x, ev.y, ev.z)
+    }
+}
+
+/// One use as the client asks for it.
+pub fn handle_use(pid: u32, bytes: [u8]) -> Option<u8> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let r: prim.ByteReader = prim.ByteReader.new(bytes)
+    if r.read_u8()? != PKT_USE {
+        return .None
+    }
+    let dim: i32 = r.read_i32_le()?
+    let x: i32 = r.read_i32_le()?
+    let y: i32 = r.read_i32_le()?
+    let z: i32 = r.read_i32_le()?
+    let item: u8 = r.read_u8()?
+    let book: u8 = r.read_u8()?
+    let cat: u8 = r.read_u8()?
+    .Some(disenchant(read_rules(), pid, dim, x, y, z, item, book, cat))
+}
+
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let buf: [u8; 64] = [0u8; 64]
+    for _n in 0u32..64u32 {
+        let .Some((sender, len)) = marrow.Net.recv(channel(), mut buf) else { break }
+        if len > 64u32 {
+            continue
+        }
+        if handle_use(sender, buf[0u64..len.to_u64()]) is .Some(answer) {
+            let out: [u8; 2] = [PKT_ANSWER, answer]
+            let _sent: bool = marrow.Net.send_player(sender, channel(), out)
+        }
+    }
+}
+
+/// Reads one packet from the server.
+pub fn read_packet(mut c: Client, bytes: [u8]) -> Option<bool> {
+    let r: prim.ByteReader = prim.ByteReader.new(bytes)
+    let kind: u8 = r.read_u8()?
+    if kind == PKT_ANSWER {
+        c.answer = r.read_u8()?
+        return .Some(true)
+    }
+    if kind != PKT_OPEN {
+        return .None
+    }
+    c.dim = r.read_i32_le()?
+    c.x = r.read_i32_le()?
+    c.y = r.read_i32_le()?
+    c.z = r.read_i32_le()?
+    c.rules.without = r.read_u8()? != 0u8
+    for i in 0u64..CATALYSTS {
+        c.rules.need[i] = r.read_u8()?
+    }
+    c.open = true
+    c.seen = false
+    c.item = NO_SLOT
+    c.book = NO_SLOT
+    c.cat = NO_SLOT
+    c.answer = OK
+    .Some(true)
+}
+
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let sl: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    let buf: [u8; 64] = [0u8; 64]
+    for _n in 0u32..16u32 {
+        let .Some((_sender, len)) = marrow.Net.recv(channel(), mut buf) else { break }
+        if len <= 64u32 {
+            let _read: Option<bool> = read_packet(mut sl[0u64], buf[0u64..len.to_u64()])
+        }
+    }
+}
+
+/// Closes the screen on the inventory key.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Input } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let sl: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    if !sl[0u64].open {
+        return
+    }
+    if marrow.Ui.gui_screen_id() == SCREEN.to_u32() {
+        sl[0u64].seen = true
+        if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) || marrow.Input.key_just_pressed(marrow.KEY_E) {
+            let _closed: bool = marrow.Ui.close_local_screen()
+        }
+    } else if sl[0u64].seen {
+        sl[0u64].open = false
+    }
+}
+
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Net, marrow.WorldRead, marrow.Assets, marrow.Data } {
+    if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != SCREEN.to_u32() {
+        return
+    }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let sl: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    if sl[0u64].open {
+        draw(mut sl[0u64])
+    }
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_client<std.Box<Client>>()
+}

@@ -1,0 +1,264 @@
+namespace disenchanter
+
+// The screen: the original's picture, with its slots filled by picking from the inventory below.
+
+const WIDTH: f32 = 176.0f32
+const HEIGHT: f32 = 190.0f32
+const TEXT: u32 = 0x4040_40FFu32
+const PICKED: u32 = 0x40FF_4060u32
+const TEXTURE: str = "disenchanter:textures/gui/container/disenchanter.png"
+
+pub const SCREEN: u16 = 0x4445u16
+
+/// What the client knows while its screen is open.
+pub struct Client {
+    pub open: bool
+    pub seen: bool
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub rules: Rules
+    pub item: u8
+    pub book: u8
+    pub cat: u8
+    /// What the server said about the last use.
+    pub answer: u8
+}
+
+pub fn client_new() -> std.Box<Client> {
+    std.Box.new<Client>(Client {
+        open: false, seen: false, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, rules: default_rules(),
+        item: NO_SLOT, book: NO_SLOT, cat: NO_SLOT, answer: OK
+    })
+}
+
+priv fn book_hash() -> u64 {
+    marrow.channel_hash("minecraft:book")
+}
+
+priv fn enchanted(slot: u8) -> bool needs { marrow.WorldRead } {
+    let out: [marrow.ItemEnchantment; 1] = [marrow.item_enchantment_empty(); 1]
+    marrow.WorldRead.player_item_enchantments(0u32, slot.to_u16(), mut out) > 0u32
+}
+
+priv fn stack(slot: u8) -> marrow.StackHandle needs { marrow.WorldRead } {
+    if slot == NO_SLOT {
+        return marrow.stack_handle_empty()
+    }
+    marrow.WorldRead.player_slot_get(0u32, slot.to_u16())
+}
+
+/// A click on an inventory slot puts it in the table, or takes it out again.
+pub fn choose(mut c: Client, slot: u8) needs { marrow.WorldRead } {
+    c.answer = OK
+    if slot == c.item {
+        c.item = NO_SLOT
+        return
+    }
+    if slot == c.book {
+        c.book = NO_SLOT
+        return
+    }
+    if slot == c.cat {
+        c.cat = NO_SLOT
+        return
+    }
+    let st: marrow.StackHandle = stack(slot)
+    if st.amount <= 0i64 {
+        return
+    }
+    if st.key.bits == book_hash() {
+        c.book = slot
+    } else if catalyst_of(st.key.bits) is .Some(_) {
+        c.cat = slot
+    } else if st.key.bits != marrow.channel_hash("minecraft:enchanted_book") && enchanted(slot) {
+        c.item = slot
+    }
+}
+
+/// Lets go of slots whose item is no longer what it was picked as.
+pub fn forget_moved(mut c: Client) needs { marrow.WorldRead } {
+    if c.item != NO_SLOT && (stack(c.item).amount <= 0i64 || !enchanted(c.item)) {
+        c.item = NO_SLOT
+    }
+    if c.book != NO_SLOT && (stack(c.book).amount <= 0i64 || stack(c.book).key.bits != book_hash()) {
+        c.book = NO_SLOT
+    }
+    if c.cat != NO_SLOT && (stack(c.cat).amount <= 0i64 || catalyst_of(stack(c.cat).key.bits) is .None) {
+        c.cat = NO_SLOT
+    }
+}
+
+/// Why the button is off, `OK` when it is on.
+pub fn blocked(c: Client) -> u8 needs { marrow.WorldRead, marrow.Data } {
+    if c.item == NO_SLOT {
+        return NEED_ITEM
+    }
+    if marrow.Data.tag_has(marrow.channel_hash("disenchanter:blacklist"), stack(c.item).key) {
+        return BLACKLISTED
+    }
+    if stack(c.item).amount != 1i64 {
+        return STACKED
+    }
+    if c.book == NO_SLOT {
+        return NEED_BOOK
+    }
+    if c.cat == NO_SLOT {
+        return if c.rules.without { OK } else { NEED_CATALYST }
+    }
+    let cat: marrow.StackHandle = stack(c.cat)
+    let .Some(k) = catalyst_of(cat.key.bits) else { return NEED_CATALYST }
+    let need: u32 = c.rules.need[k].to_u32()
+    if need == 0u32 {
+        NEED_CATALYST
+    } else if cat.amount < need.to_i64() {
+        NOT_ENOUGH
+    } else {
+        OK
+    }
+}
+
+priv fn translated(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Assets.localize(std.hash.xxh64(key, 0u64), mut buf)
+    if n == 0u32 || n > 256u32 {
+        return fallback.clone()
+    }
+    std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
+}
+
+priv fn reason_text(r: u8) -> str needs { marrow.Assets } {
+    let fallback: str = match r {
+        1u8 => "Pick an enchanted item below",
+        2u8 => "This item has no enchantments",
+        3u8 => "Blacklisted",
+        4u8 => "Only one item at a time",
+        5u8 => "Pick a book below",
+        6u8 => "Pick a catalyst below",
+        7u8 => "More catalyst items required",
+        8u8 => "No room for the book",
+        _ => "Nothing happened",
+    }
+    translated("disenchanter.reason.$r", fallback)
+}
+
+priv fn catalyst_line(kind: u64) -> str needs { marrow.Assets } {
+    let name: str = catalyst_name(kind)
+    translated("disenchanter.catalyst.$name", name)
+}
+
+priv fn icon(st: marrow.StackHandle) -> marrow.ItemView {
+    let v: marrow.ItemView = marrow.item_view_empty()
+    if st.amount > 0i64 {
+        v.key = marrow.stack_handle_icon_key(st)
+        v.nbt_hash = st.aux_val & 0xFFFF_FFFFu64
+        v.count = (st.amount.to_u64() & 0xFFFFu64).to_u32()
+        v.count_i64 = st.amount
+    }
+    v
+}
+
+priv fn fill(r: marrow.Rect, color: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(r, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT, rgba0: color, rgba1: color,
+        radius_px: 0u8, border_half_px: 0u8, uv: (0u16, 0u16, 0u16, 0u16), aux: (0u8, 0u8, 0u8, 0u8), flags: 0u8,
+    })
+}
+
+priv fn centred(id: str, text: str, mid: f32, y: f32, color: u32) needs { marrow.Ui } {
+    let w: f32 = marrow.Ui.measure_text(text, 0u8, 1.0f32, 0u8)
+    marrow.Ui.glyph_run(id, text, std.f32.floor(mid - w * 0.5f32), y, 0u8, 1.0f32, color, 0u8)
+}
+
+/// Draws one slot and returns whether it was clicked and whether the pointer is on it.
+priv fn slot(id: str, st: marrow.StackHandle, x: f32, y: f32) -> (bool, bool) needs { marrow.Ui } {
+    let r: marrow.Rect = marrow.rect(x, y, 16.0f32, 16.0f32)
+    let i: marrow.Interaction = marrow.Ui.sense(id, marrow.UiRole.Panel, "", r)
+    if st.amount > 0i64 {
+        marrow.Ui.item(id, icon(st), r)
+    }
+    (i.clicked, i.hovered)
+}
+
+pub fn draw(mut c: Client) needs { marrow.Ui, marrow.Input, marrow.Net, marrow.WorldRead, marrow.Assets, marrow.Data } {
+    forget_moved(mut c)
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let gx: f32 = std.f32.floor((vw - WIDTH) * 0.5f32)
+    let gy: f32 = std.f32.floor((vh - HEIGHT) * 0.5f32)
+    marrow.Ui.capture_mouse()
+    fill(marrow.rect(0.0f32, 0.0f32, vw, vh), 0x0000_0088u32)
+    let panel: marrow.Rect = marrow.rect(gx, gy, WIDTH, HEIGHT)
+    marrow.Ui.r#region("disenchanter.panel", panel, true)
+    let _shown: bool = marrow.Ui.sprite_require(TEXTURE)
+    let _drawn: bool = marrow.Ui.sprite(std.hash.xxh64(TEXTURE, 0u64), marrow.rect(0.0f32, 0.0f32, WIDTH, HEIGHT), panel, 0xFFFF_FFFFu32)
+    centred("disenchanter.title", translated("disenchanter.gui.title", "Disenchanter"), gx + WIDTH * 0.5f32, gy + 6.0f32, TEXT)
+
+    let hint: str = ""
+    let picked: [u8; 3] = [c.item, c.book, c.cat]
+    let places: [(f32, f32); 3] = [(17.0f32, 76.0f32), (143.0f32, 76.0f32), (80.0f32, 49.0f32)]
+    for k in 0u64..3u64 {
+        let (px, py): (f32, f32) = places[k]
+        let (clicked, over) = slot("disenchanter.input.$k", stack(picked[k]), gx + px, gy + py)
+        if clicked && picked[k] != NO_SLOT {
+            choose(mut c, picked[k])
+        }
+        if over && k == 2u64 && picked[k] != NO_SLOT {
+            if catalyst_of(stack(picked[k]).key.bits) is .Some(kind) {
+                hint = catalyst_line(kind)
+            }
+        }
+    }
+
+    for n in 0u8..36u8 {
+        // Three inventory rows, then the hotbar a little lower.
+        let inv: u8 = if n < 27u8 { n + 9u8 } else { n - 27u8 }
+        let x: f32 = gx + 8.0f32 + (n % 9u8).to_u32().to_f32() * 18.0f32
+        let y: f32 = gy + if n < 27u8 { 108.0f32 + (n / 9u8).to_u32().to_f32() * 18.0f32 } else { 166.0f32 }
+        let st: marrow.StackHandle = stack(inv)
+        let (clicked, over) = slot("disenchanter.inv.$inv", st, x, y)
+        if inv == c.item || inv == c.book || inv == c.cat {
+            fill(marrow.rect(x, y, 16.0f32, 16.0f32), PICKED)
+        }
+        if clicked {
+            choose(mut c, inv)
+        }
+        if over && st.amount > 0i64 {
+            if catalyst_of(st.key.bits) is .Some(kind) {
+                hint = catalyst_line(kind)
+            } else {
+                let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+                let _tip: bool = marrow.Ui.tooltip_show_item(st.key.bits, (st.aux_val & 0xFFFF_FFFFu64).to_u32(), 1u32, mx.to_i32(), my.to_i32())
+            }
+        }
+    }
+
+    let why: u8 = blocked(c)
+    let button: marrow.Rect = marrow.rect(gx + 46.0f32, gy + 74.0f32, 84.0f32, 20.0f32)
+    let press: marrow.Interaction = marrow.Ui.sense("disenchanter.button", marrow.UiRole.Button, "Disenchant", button)
+    fill(button, 0x0000_00FFu32)
+    fill(marrow.rect(gx + 47.0f32, gy + 75.0f32, 82.0f32, 18.0f32),
+        if why != OK { 0x4A4A_4AFFu32 } else if press.hovered { 0x7C87_BEFFu32 } else { 0x7070_70FFu32 })
+    centred("disenchanter.button.text", translated("disenchanter.gui.button", "Disenchant"), gx + 88.0f32, gy + 80.0f32,
+        if why != OK { 0xA0A0_A0FFu32 } else { 0xFFFF_FFFFu32 })
+    if press.clicked && why == OK {
+        c.answer = OK
+        let packet: Vec<u8> = use_packet(c)
+        let _sent: bool = marrow.Net.send_server(channel(), packet.view_of())
+    }
+    if press.hovered {
+        if why != OK {
+            hint = reason_text(why)
+        } else if c.cat != NO_SLOT {
+            if catalyst_of(stack(c.cat).key.bits) is .Some(kind) {
+                hint = catalyst_line(kind)
+            }
+        }
+    }
+    if c.answer != OK {
+        centred("disenchanter.answer", reason_text(c.answer), gx + WIDTH * 0.5f32, gy + HEIGHT + 4.0f32, 0xFF55_55FFu32)
+    }
+    if !hint.is_empty() {
+        marrow.Ui.tooltip("disenchanter.hint", hint)
+    }
+}

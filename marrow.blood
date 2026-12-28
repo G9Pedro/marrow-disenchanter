@@ -1,0 +1,20 @@
+// Unofficial Marrow port of gliscowo/disenchanter (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "disenchanter"
+    name: "Disenchanter (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "A table that takes enchantments off items and puts them into books, with catalysts that change what you get. Unofficial Marrow port of Disenchanter."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "glisco (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-disenchanter"
+    homepage: "https://github.com/G9Pedro/marrow-disenchanter"
+    issues: "https://github.com/G9Pedro/marrow-disenchanter/issues"
+    icon: "assets/disenchanter/icon.png"
+    caps: [.WorldRead, .WorldWrite, .Save, .Net, .Hud, .Input, .Assets]
+    hooks: [.BlockInteract, .NetC2s, .NetS2c, .ClientTick, .Hud2d, .Shutdown]
+    deps: []
+}

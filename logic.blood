@@ -1,0 +1,310 @@
+namespace disenchanter
+
+// Which enchantments go where. Nothing here touches the game.
+
+pub const CATALYSTS: u64 = 7u64
+pub const NONE: u64 = 7u64
+pub const NO_SLOT: u8 = 255u8
+
+pub const OK: u8 = 0u8
+pub const NEED_ITEM: u8 = 1u8
+pub const NOT_ENCHANTED: u8 = 2u8
+pub const BLACKLISTED: u8 = 3u8
+pub const STACKED: u8 = 4u8
+pub const NEED_BOOK: u8 = 5u8
+pub const NEED_CATALYST: u8 = 6u8
+pub const NOT_ENOUGH: u8 = 7u8
+pub const NO_ROOM: u8 = 8u8
+pub const FAILED: u8 = 9u8
+
+/// The catalyst items, without `minecraft:`.
+pub fn catalyst_name(i: u64) -> str {
+    match i {
+        0u64 => "emerald",
+        1u64 => "diamond",
+        2u64 => "ender_pearl",
+        3u64 => "heart_of_the_sea",
+        4u64 => "amethyst_shard",
+        5u64 => "nether_star",
+        _ => "experience_bottle",
+    }
+}
+
+pub fn catalyst_of(item: u64) -> Option<u64> {
+    for i in 0u64..CATALYSTS {
+        let name: str = catalyst_name(i)
+        if marrow.channel_hash("minecraft:$name") == item {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The server's options: how many of each catalyst a use takes (0 = off), and whether none is needed.
+@derive(Copy)
+pub struct Rules {
+    pub without: bool
+    pub need: [u8; 7]
+}
+
+pub fn default_rules() -> Rules {
+    Rules { without: true, need: [1u8; 7] }
+}
+
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.for_mod("disenchanter")
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.flag("allow_without_catalyst", true)))
+    for i in 0u64..CATALYSTS {
+        let name: str = catalyst_name(i)
+        content.CfgSchema.add(mut s, content.CfgField.with_tooltip(content.CfgField.server(content.CfgField.int(name, 0, 64, 1)),
+            "Items one use takes, 0 turns this catalyst off"))
+    }
+    s
+}
+
+pub fn read_rules() -> Rules needs { marrow.Core } {
+    let schema: content.CfgSchema = config_schema()
+    let c: content.CfgStore = marrow.cfg_read(schema, "disenchanter")
+    let r: Rules = default_rules()
+    r.without = content.CfgStore.get_bool(c, schema, "allow_without_catalyst") ?? true
+    for i in 0u64..CATALYSTS {
+        let n: i64 = content.CfgStore.get_int(c, schema, catalyst_name(i)) ?? 1
+        r.need[i] = if n >= 0 && n <= 64 { (n.to_u64() & 0xFFu64).to_u8() } else { 1u8 }
+    }
+    r
+}
+
+pub struct Ench {
+    pub name: str
+    pub level: u32
+}
+
+priv fn skip_string(raw: [u8], at: u64) -> u64 {
+    let q: u8 = raw[at]
+    let i: u64 = at + 1u64
+    while i < raw.len() {
+        if raw[i] == 92u8 {
+            i += 2u64
+            continue
+        }
+        if raw[i] == q {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    raw.len()
+}
+
+/// A compound key at `at`, quoted or bare, and where its value starts.
+priv fn key_at(raw: [u8], at: u64) -> Option<(str, u64)> {
+    let i: u64 = at
+    while i < raw.len() && raw[i] == 32u8 {
+        i += 1u64
+    }
+    if i >= raw.len() {
+        return .None
+    }
+    let from: u64 = i
+    let to: u64 = i
+    if raw[i] == 34u8 || raw[i] == 39u8 {
+        let end: u64 = skip_string(raw, i)
+        from = i + 1u64
+        to = if end > from { end - 1u64 } else { from }
+        i = end
+    } else {
+        while i < raw.len() && raw[i] != 58u8 && raw[i] != 125u8 {
+            i += 1u64
+        }
+        to = i
+    }
+    while i < raw.len() && raw[i] == 32u8 {
+        i += 1u64
+    }
+    if i >= raw.len() || raw[i] != 58u8 || to <= from {
+        return .None
+    }
+    i += 1u64
+    while i < raw.len() && raw[i] == 32u8 {
+        i += 1u64
+    }
+    .Some((std.text.from_utf8_lossy(raw[from..to]), i))
+}
+
+/// The `name:level` pairs of the compound that starts at `at`.
+priv fn levels(raw: [u8], at: u64) -> Vec<Ench> {
+    let out: Vec<Ench> = Vec.new<Ench>()
+    if at >= raw.len() || raw[at] != 123u8 {
+        return move out
+    }
+    let i: u64 = at + 1u64
+    while key_at(raw, i) is .Some(k) {
+        let (name, from) = move k
+        let n: u32 = 0u32
+        let j: u64 = from
+        while j < raw.len() && raw[j] >= 48u8 && raw[j] <= 57u8 && n < 100000u32 {
+            n = n * 10u32 + (raw[j] - 48u8).to_u32()
+            j += 1u64
+        }
+        if n == 0u32 {
+            return Vec.new<Ench>()
+        }
+        out.push(Ench { name: move name, level: n })
+        while j < raw.len() && raw[j] != 44u8 && raw[j] != 125u8 {
+            j += 1u64
+        }
+        if j >= raw.len() || raw[j] == 125u8 {
+            break
+        }
+        i = j + 1u64
+    }
+    move out
+}
+
+/// The `minecraft:enchantments` of an item's component SNBT, in their order.
+pub fn parse_enchantments(snbt: [u8]) -> Vec<Ench> {
+    let depth: u32 = 0u32
+    let i: u64 = 0u64
+    while i < snbt.len() {
+        let c: u8 = snbt[i]
+        if depth == 1u32 && (snbt[i - 1u64] == 123u8 || snbt[i - 1u64] == 44u8 || snbt[i - 1u64] == 32u8) {
+            if key_at(snbt, i) is .Some(k) {
+                let (name, from) = move k
+                if name == "minecraft:enchantments" || name == "enchantments" {
+                    return levels(snbt, from)
+                }
+                i = from
+                continue
+            }
+        }
+        if c == 34u8 || c == 39u8 {
+            i = skip_string(snbt, i)
+            continue
+        }
+        if c == 123u8 || c == 91u8 {
+            depth += 1u32
+        } else if (c == 125u8 || c == 93u8) && depth > 0u32 {
+            depth -= 1u32
+        }
+        i += 1u64
+    }
+    Vec.new<Ench>()
+}
+
+/// What a use does.
+pub struct Outcome {
+    /// Enchantments of the new book.
+    pub book: Vec<Ench>
+    /// Enchantments the item keeps, when it is kept.
+    pub left: Vec<Ench>
+    pub keep: bool
+    pub damage: u32
+    pub catalyst_used: u32
+}
+
+priv fn copy(e: Ench) -> Ench {
+    Ench { name: e.name.clone(), level: e.level }
+}
+
+/// Takes one of `from` at random.
+priv fn pick(mut from: Vec<u64>, seed: u64, mut draw: u64) -> u64 {
+    draw += 1u64
+    let at: u64 = std.hash.xxh64("$seed $draw", 0u64) % from.len()
+    let chosen: u64 = from[at]
+    let rest: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..from.len() {
+        if i != at {
+            rest.push(from[i])
+        }
+    }
+    from = move rest
+    chosen
+}
+
+/// What catalyst `kind` (`NONE` for none) makes of an item with the enchantments `all`, which is not empty.
+pub fn apply(all: Vec<Ench>, kind: u64, need: u32, damage: u32, max_damage: u32, seed: u64) -> Outcome {
+    let out: Outcome = Outcome {
+        book: Vec.new<Ench>(), left: Vec.new<Ench>(), keep: false, damage, catalyst_used: if kind == NONE { 0u32 } else { need }
+    }
+    let order: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..all.len() {
+        order.push(i)
+    }
+    let draw: u64 = 0u64
+    match kind {
+        0u64 => {
+            // Emerald: two random ones.
+            while out.book.len() < 2u64 && !order.is_empty() {
+                out.book.push(copy(all[pick(mut order, seed, mut draw)]))
+            }
+        },
+        1u64 => {
+            // Diamond: the first and two random ones.
+            out.book.push(copy(all[0u64]))
+            let rest: Vec<u64> = Vec.new<u64>()
+            for i in 1u64..all.len() {
+                rest.push(i)
+            }
+            while out.book.len() < 3u64 && !rest.is_empty() {
+                out.book.push(copy(all[pick(mut rest, seed, mut draw)]))
+            }
+        },
+        2u64 => {
+            // Ender pearl: a random one, and the item pays 500 durability.
+            let gone: u64 = pick(mut order, seed, mut draw)
+            out.book.push(copy(all[gone]))
+            for i in 0u64..all.len() {
+                if i != gone {
+                    out.left.push(copy(all[i]))
+                }
+            }
+            out.damage = damage + 500u32
+            out.keep = out.damage < max_damage
+        },
+        3u64 => {
+            // Heart of the sea: all of them, one level lower.
+            for i in 0u64..all.len() {
+                out.book.push(Ench { name: all[i].name.clone(), level: if all[i].level > 1u32 { all[i].level - 1u32 } else { 1u32 } })
+            }
+        },
+        4u64 => {
+            // Amethyst shard: the first one, the item keeps none.
+            out.book.push(copy(all[0u64]))
+            out.keep = true
+        },
+        5u64 => {
+            // Nether star: all of them, and the item stays.
+            for i in 0u64..all.len() {
+                out.book.push(copy(all[i]))
+            }
+            out.keep = true
+        },
+        6u64 => {
+            // Experience bottle: all of the highest level.
+            let top: u32 = 0u32
+            for i in 0u64..all.len() {
+                top = std.num.max(top, all[i].level)
+            }
+            for i in 0u64..all.len() {
+                if all[i].level == top {
+                    out.book.push(copy(all[i]))
+                }
+            }
+        },
+        _ => {
+            out.book.push(copy(all[0u64]))
+        },
+    }
+    move out
+}
+
+/// The component compound `"key":{"name":level,...}`.
+pub fn compound(key: str, list: Vec<Ench>) -> str {
+    let body: str = ""
+    for i in 0u64..list.len() {
+        let name: str = list[i].name.clone()
+        let level: u32 = list[i].level
+        let sep: str = if i == 0u64 { "" } else { "," }
+        body = "$body$sep\"$name\":$level"
+    }
+    "\"$key\":{$body}"
+}

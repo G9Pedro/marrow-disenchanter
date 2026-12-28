@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " W ",
+    "EOE",
+    "OOO"
+  ],
+  "key": {
+    "O": "minecraft:crying_obsidian",
+    "E": "minecraft:emerald_block",
+    "W": "minecraft:black_carpet"
+  },
+  "result": {
+    "id": "disenchanter:disenchanter"
+  }
+}

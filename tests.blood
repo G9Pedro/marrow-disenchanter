@@ -1,0 +1,208 @@
+namespace disenchanter
+
+// SimHost tests: enchantments move or are removed exactly once, and a refused use changes nothing.
+
+const ME: u32 = 7u32
+const SWORD: u16 = 0u16
+const BOOKS: u16 = 1u16
+const STAR: u16 = 2u16
+const SWORD_SNBT: str = "{\"minecraft:damage\":10,\"minecraft:enchantments\":{\"minecraft:sharpness\":3,\"minecraft:unbreaking\":1}}"
+
+priv fn h(id: str) -> u64 {
+    marrow.channel_hash(id)
+}
+
+priv fn item(id: str, count: i64, meta: u32) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(h(id)), amount: count, aux_val: meta.to_u64() }
+}
+
+priv fn put(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, st: marrow.StackHandle) {
+    provide { marrow.SimHost(s) } {
+        assert marrow.WorldWrite.set_player_slot(ME, slot, st)
+    }
+}
+
+priv fn get(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) -> marrow.StackHandle {
+    provide { marrow.SimHost(s) } {
+        marrow.WorldRead.player_slot_get(ME, slot)
+    }
+}
+
+priv fn snbt(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, st: marrow.StackHandle) -> str {
+    provide { marrow.SimHost(s) } {
+        let buf: [u8; 1024] = [0u8; 1024]
+        let n: i64 = marrow.WorldRead.item_components_snbt(st.key.bits, (st.aux_val & 0xFFFF_FFFFu64).to_u32(), false, mut buf)
+        if n <= 0i64 { "" } else { std.text.from_utf8_lossy(buf[0u64..n.to_u64()]) }
+    }
+}
+
+priv fn has(text: str, part: str) -> bool {
+    let a: [u8] = text
+    let b: [u8] = part
+    if b.len() > a.len() {
+        return false
+    }
+    for i in 0u64..=a.len() - b.len() {
+        if std.bytes.eq(a[i..i + b.len()], b) {
+            return true
+        }
+    }
+    false
+}
+
+/// The table at 4 64 4, and a player next to it with a worn enchanted sword, two books and two nether stars.
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let cube: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.75f32, 1.0f32]
+    marrow.sim_register_block_state(s, 100u32, BLOCK, false, 1u32, 5.0f32, cube)
+    let _p = marrow.sim_add_player(s, ME, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 6.5f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_set_chunk_loaded_locked(mut st, 0i32, 0i32, 0i32, true)
+    })
+    let meta: u32 = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 4i32, 100u32)
+        marrow.WorldWrite.component_intern_snbt(marrow.META_ID_EMPTY, marrow.SNBT_ITEM_COMPONENTS, SWORD_SNBT)
+    }
+    let ench: [marrow.ItemEnchantment; 2] = [
+        marrow.ItemEnchantment { hash: h("minecraft:sharpness"), level: 3u32 },
+        marrow.ItemEnchantment { hash: h("minecraft:unbreaking"), level: 1u32 },
+    ]
+    let lore: [str; 0] = []
+    let pages: [str; 0] = []
+    marrow.sim_set_player_item_details(s, ME, SWORD,
+        marrow.sim_item_details_new(1u32, 10u32, 1561u32, 0u64, 0u32, "", "", ench, lore, "", "", pages))
+    put(s, SWORD, item("minecraft:diamond_sword", 1, meta))
+    put(s, BOOKS, item("minecraft:book", 2, 0u32))
+    put(s, STAR, item("minecraft:nether_star", 2, 0u32))
+    s
+}
+
+priv fn use_table(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, rules: Rules, sword: u8, book: u8, cat: u8) -> u8 {
+    provide { marrow.SimHost(s) } {
+        disenchant(rules, ME, 0i32, 4i32, 64i32, 4i32, sword, book, cat)
+    }
+}
+
+priv fn untouched(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    get(s, SWORD).amount == 1i64 && has(snbt(s, get(s, SWORD)), "sharpness") && get(s, BOOKS).amount == 2i64
+        && get(s, STAR).amount == 2i64 && get(s, 3u16).amount <= 0i64
+}
+
+priv fn done(move s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    marrow.sim_close(move s)
+}
+
+priv fn three() -> Vec<Ench> {
+    let v: Vec<Ench> = Vec.new<Ench>()
+    v.push(Ench { name: "minecraft:a", level: 1u32 })
+    v.push(Ench { name: "minecraft:b", level: 3u32 })
+    v.push(Ench { name: "minecraft:c", level: 3u32 })
+    move v
+}
+
+test "each catalyst gives the original's share, and only three keep the item" {
+    let plain: Outcome = apply(three(), NONE, 0u32, 0u32, 100u32, 1u64)
+    assert plain.book.len() == 1u64 && plain.book[0u64].name == "minecraft:a" && !plain.keep && plain.catalyst_used == 0u32
+    let emerald: Outcome = apply(three(), 0u64, 1u32, 0u32, 100u32, 1u64)
+    assert emerald.book.len() == 2u64 && !emerald.keep && emerald.book[0u64].name != emerald.book[1u64].name
+    let diamond: Outcome = apply(three(), 1u64, 1u32, 0u32, 100u32, 1u64)
+    assert diamond.book.len() == 3u64 && diamond.book[0u64].name == "minecraft:a" && !diamond.keep
+    let pearl: Outcome = apply(three(), 2u64, 1u32, 5u32, 1561u32, 1u64)
+    assert pearl.book.len() == 1u64 && pearl.left.len() == 2u64 && pearl.keep && pearl.damage == 505u32
+    assert pearl.left[0u64].name != pearl.book[0u64].name && pearl.left[1u64].name != pearl.book[0u64].name
+    assert !apply(three(), 2u64, 1u32, 0u32, 500u32, 1u64).keep
+    let heart: Outcome = apply(three(), 3u64, 1u32, 0u32, 100u32, 1u64)
+    assert heart.book.len() == 3u64 && heart.book[0u64].level == 1u32 && heart.book[1u64].level == 2u32 && !heart.keep
+    let shard: Outcome = apply(three(), 4u64, 1u32, 0u32, 100u32, 1u64)
+    assert shard.book.len() == 1u64 && shard.keep && shard.left.is_empty()
+    let star: Outcome = apply(three(), 5u64, 2u32, 0u32, 100u32, 1u64)
+    assert star.book.len() == 3u64 && star.keep && star.left.is_empty() && star.catalyst_used == 2u32
+    let bottle: Outcome = apply(three(), 6u64, 1u32, 0u32, 100u32, 1u64)
+    assert bottle.book.len() == 2u64 && bottle.book[0u64].name == "minecraft:b" && !bottle.keep
+}
+
+test "enchantments are read from the item's own component only" {
+    let text: str = "{\"minecraft:custom_data\":{\"minecraft:enchantments\":{\"x:y\":1}},\"minecraft:stored_enchantments\":{\"x:z\":1},\"minecraft:enchantments\":{\"minecraft:mending\":1,\"minecraft:sharpness\":5}}"
+    let got: Vec<Ench> = parse_enchantments(text)
+    assert got.len() == 2u64 && got[0u64].name == "minecraft:mending" && got[1u64].level == 5u32
+    let none: str = "{\"minecraft:damage\":3}"
+    assert parse_enchantments(none).is_empty()
+}
+
+test "without a catalyst the item and one book become one enchanted book, once" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    assert use_table(s, default_rules(), 0u8, 1u8, NO_SLOT) == OK
+    let made: marrow.StackHandle = get(s, SWORD)
+    assert made.key.bits == h("minecraft:enchanted_book") && made.amount == 1i64
+    assert has(snbt(s, made), "sharpness") && !has(snbt(s, made), "unbreaking")
+    assert get(s, BOOKS).amount == 1i64 && get(s, STAR).amount == 2i64
+    // The same request again: the sword is gone.
+    assert use_table(s, default_rules(), 0u8, 1u8, NO_SLOT) == NOT_ENCHANTED
+    assert get(s, BOOKS).amount == 1i64 && get(s, 3u16).amount <= 0i64
+    done(move s)
+}
+
+test "a nether star moves every enchantment into the book and leaves the worn item without them" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    assert use_table(s, default_rules(), 0u8, 1u8, 2u8) == OK
+    let sword: marrow.StackHandle = get(s, SWORD)
+    assert sword.key.bits == h("minecraft:diamond_sword")
+    assert !has(snbt(s, sword), "sharpness") && has(snbt(s, sword), "damage")
+    let made: marrow.StackHandle = get(s, 3u16)
+    assert made.key.bits == h("minecraft:enchanted_book")
+    assert has(snbt(s, made), "sharpness") && has(snbt(s, made), "unbreaking")
+    assert get(s, BOOKS).amount == 1i64 && get(s, STAR).amount == 1i64
+    done(move s)
+}
+
+test "with no room for the book nothing changes" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    for i in 3u16..36u16 {
+        put(s, i, item("minecraft:dirt", 1, 0u32))
+    }
+    assert use_table(s, default_rules(), 0u8, 1u8, 2u8) == NO_ROOM
+    assert get(s, SWORD).amount == 1i64 && has(snbt(s, get(s, SWORD)), "sharpness")
+    assert get(s, BOOKS).amount == 2i64 && get(s, STAR).amount == 2i64
+    done(move s)
+}
+
+test "a refused use changes nothing" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    let strict: Rules = default_rules()
+    strict.without = false
+    assert use_table(s, strict, 0u8, 1u8, NO_SLOT) == NEED_CATALYST
+    strict.need[5u64] = 3u8
+    assert use_table(s, strict, 0u8, 1u8, 2u8) == NOT_ENOUGH
+    strict.need[5u64] = 0u8
+    assert use_table(s, strict, 0u8, 1u8, 2u8) == NEED_CATALYST
+    assert use_table(s, default_rules(), 0u8, 0u8, NO_SLOT) == NEED_BOOK
+    assert use_table(s, default_rules(), 0u8, 2u8, NO_SLOT) == NEED_BOOK
+    assert use_table(s, default_rules(), 0u8, 1u8, 1u8) == NEED_CATALYST
+    assert use_table(s, default_rules(), 90u8, 1u8, NO_SLOT) == NEED_ITEM
+    // Somewhere that is no table, and a table out of reach.
+    provide { marrow.SimHost(s) } {
+        assert disenchant(default_rules(), ME, 0i32, 4i32, 63i32, 4i32, 0u8, 1u8, NO_SLOT) == FAILED
+        marrow.WorldWrite.set_block(0i32, 14i32, 64i32, 4i32, 100u32)
+        assert disenchant(default_rules(), ME, 0i32, 14i32, 64i32, 4i32, 0u8, 1u8, NO_SLOT) == FAILED
+    }
+    assert untouched(s)
+    done(move s)
+}
+
+test "a request from the client is read and answered by the server's rules" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    let c: std.Box<Client> = client_new()
+    let sl: [Client] = std.Box.view_of_mut<Client>(mut c)
+    let opened: Vec<u8> = open_packet(default_rules(), 0i32, 4i32, 64i32, 4i32)
+    assert read_packet(mut sl[0u64], opened.view_of()) is .Some(_)
+    assert sl[0u64].open && sl[0u64].y == 64i32 && sl[0u64].rules.without
+    sl[0u64].item = 0u8
+    sl[0u64].book = 1u8
+    let request: Vec<u8> = use_packet(sl[0u64])
+    provide { marrow.SimHost(s) } {
+        assert handle_use(ME, request.view_of()) == .Some(OK)
+        assert handle_use(ME, request.view_of()[0u64..5u64]) is .None
+    }
+    assert get(s, BOOKS).amount == 1i64
+    done(move s)
+}

@@ -1,0 +1,200 @@
+namespace disenchanter
+
+// One use of the table. Nothing is ever held by the mod: the screen only names slots of the player's own
+// inventory, and everything is checked and then changed in one go.
+
+/// Offhand.
+pub const OFFHAND: u8 = 40u8
+
+priv fn slot_ok(s: u8) -> bool {
+    s < 36u8 || s == OFFHAND
+}
+
+/// True when the player stands at a disenchanter they may use.
+pub fn at_table(pid: u32, dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    if pid == 0u32 || !marrow.WorldRead.player_may_interact(pid, dim, x, y, z) {
+        return false
+    }
+    if marrow.WorldRead.player_vitals(pid) is .Some(v) && v.game_mode == marrow.GAME_MODE_SPECTATOR {
+        return false
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let n: i64 = marrow.WorldRead.block_state_name(marrow.WorldRead.get_block(dim, x, y, z), mut buf)
+    let want: [u8] = BLOCK
+    if n < want.len().to_i64() || n > 64i64 || !std.bytes.eq(buf[0u64..want.len()], want) {
+        return false
+    }
+    let p: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let dx: f64 = p.x - x.to_f64() - 0.5f64
+    let dy: f64 = p.y - y.to_f64() - 0.5f64
+    let dz: f64 = p.z - z.to_f64() - 0.5f64
+    dx * dx + dy * dy + dz * dz <= 64.0f64
+}
+
+/// The item's enchantments by name, only when the text agrees with what the game reports for the slot.
+priv fn enchantments_of(pid: u32, slot: u16, st: marrow.StackHandle) -> Vec<Ench> needs { marrow.WorldRead } {
+    let buf: [u8; 16384] = [0u8; 16384]
+    let n: i64 = marrow.WorldRead.item_components_snbt(st.key.bits, (st.aux_val & 0xFFFF_FFFFu64).to_u32(), false, mut buf)
+    if n <= 0i64 || n > 16384i64 {
+        return Vec.new<Ench>()
+    }
+    let list: Vec<Ench> = parse_enchantments(buf[0u64..n.to_u64()])
+    let known: [marrow.ItemEnchantment; 64] = [marrow.item_enchantment_empty(); 64]
+    let count: u32 = marrow.WorldRead.player_item_enchantments(pid, slot, mut known)
+    if list.len() != count.to_u64() {
+        return Vec.new<Ench>()
+    }
+    for i in 0u64..list.len() {
+        let hash: u64 = marrow.channel_hash(list[i].name)
+        let found: bool = false
+        for k in 0u64..count.to_u64() {
+            if known[k].hash == hash && known[k].level == list[i].level {
+                found = true
+            }
+        }
+        if !found {
+            return Vec.new<Ench>()
+        }
+    }
+    move list
+}
+
+/// One use. Returns `OK`, or the reason nothing changed.
+pub fn disenchant(rules: Rules, pid: u32, dim: i32, x: i32, y: i32, z: i32, item_slot: u8, book_slot: u8, cat_slot: u8)
+    -> u8 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data }
+{
+    if !at_table(pid, dim, x, y, z) {
+        return FAILED
+    }
+    if !slot_ok(item_slot) {
+        return NEED_ITEM
+    }
+    if !slot_ok(book_slot) || book_slot == item_slot {
+        return NEED_BOOK
+    }
+    let item: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, item_slot.to_u16())
+    let book: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, book_slot.to_u16())
+    if item.amount <= 0i64 {
+        return NEED_ITEM
+    }
+    if book.amount <= 0i64 || book.key.bits != marrow.channel_hash("minecraft:book") {
+        return NEED_BOOK
+    }
+    if item.key.bits == marrow.channel_hash("minecraft:enchanted_book") || item.key.bits == marrow.channel_hash("minecraft:book") {
+        return NOT_ENCHANTED
+    }
+    if marrow.Data.tag_has(marrow.channel_hash("disenchanter:blacklist"), item.key) {
+        return BLACKLISTED
+    }
+    // One book cannot take the enchantments off a whole stack.
+    if item.amount != 1i64 {
+        return STACKED
+    }
+    let kind: u64 = NONE
+    let need: u32 = 0u32
+    let cat: marrow.StackHandle = marrow.stack_handle_empty()
+    if cat_slot == NO_SLOT {
+        if !rules.without {
+            return NEED_CATALYST
+        }
+    } else {
+        if !slot_ok(cat_slot) || cat_slot == item_slot || cat_slot == book_slot {
+            return NEED_CATALYST
+        }
+        cat = marrow.WorldRead.player_slot_get(pid, cat_slot.to_u16())
+        let .Some(k) = catalyst_of(cat.key.bits) else { return NEED_CATALYST }
+        kind = k
+        need = rules.need[k].to_u32()
+        if need == 0u32 {
+            return NEED_CATALYST
+        }
+        if cat.amount < need.to_i64() {
+            return NOT_ENOUGH
+        }
+    }
+    let all: Vec<Ench> = enchantments_of(pid, item_slot.to_u16(), item)
+    if all.is_empty() {
+        return NOT_ENCHANTED
+    }
+    let damage: u32 = 0u32
+    let max_damage: u32 = 0u32
+    if marrow.WorldRead.player_item_details(pid, item_slot.to_u16()) is .Some(d) {
+        damage = d.damage
+        max_damage = d.max_damage
+    }
+    let time: i64 = if marrow.WorldRead.world_info(0) is .Some(w) { w.game_time } else { 0i64 }
+    let seed: u64 = std.hash.xxh64("$pid $time", 17u64)
+    let out: Outcome = apply(all, kind, need, damage, max_damage, seed)
+
+    let stored: str = compound("minecraft:stored_enchantments", out.book)
+    let book_meta: u32 = marrow.WorldWrite.component_intern_snbt(marrow.META_ID_EMPTY, marrow.SNBT_ITEM_COMPONENTS, "{$stored}")
+    if book_meta == marrow.META_ID_INVALID || book_meta == marrow.META_ID_EMPTY {
+        return FAILED
+    }
+    let kept_meta: u32 = 0u32
+    if out.keep {
+        let rest: str = compound("minecraft:enchantments", out.left)
+        let now: u32 = out.damage
+        let hurt: str = if now != damage { ",\"minecraft:damage\":$now" } else { "" }
+        kept_meta = marrow.WorldWrite.component_intern_snbt((item.aux_val & 0xFFFF_FFFFu64).to_u32(),
+            marrow.SNBT_ITEM_COMPONENTS, "{$rest$hurt}")
+        if kept_meta == marrow.META_ID_INVALID {
+            return FAILED
+        }
+    }
+
+    // The book goes to the first slot that is empty once the inputs are taken.
+    let dest: u16 = 36u16
+    for s in 0u16..36u16 {
+        let there: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s)
+        let freed: bool = (s == item_slot.to_u16() && !out.keep)
+            || (s == book_slot.to_u16() && book.amount == 1i64)
+            || (s == cat_slot.to_u16() && out.catalyst_used > 0u32 && cat.amount == out.catalyst_used.to_i64())
+        if there.amount <= 0i64 || freed {
+            dest = s
+            break
+        }
+    }
+    if dest == 36u16 {
+        return NO_ROOM
+    }
+
+    let kept: marrow.StackHandle = if out.keep {
+        marrow.StackHandle { key: item.key, amount: 1i64, aux_val: kept_meta.to_u64() }
+    } else {
+        marrow.stack_handle_empty()
+    }
+    if !marrow.WorldWrite.set_player_slot(pid, item_slot.to_u16(), kept) {
+        return FAILED
+    }
+    take(pid, book_slot.to_u16(), book, 1u32)
+    if out.catalyst_used > 0u32 {
+        take(pid, cat_slot.to_u16(), cat, out.catalyst_used)
+    }
+    let made: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(marrow.channel_hash("minecraft:enchanted_book")), amount: 1i64, aux_val: book_meta.to_u64()
+    }
+    let _put: bool = marrow.WorldWrite.set_player_slot(pid, dest, made)
+    celebrate(dim, x, y, z, seed)
+    OK
+}
+
+priv fn take(pid: u32, slot: u16, st: marrow.StackHandle, n: u32) needs { marrow.WorldWrite } {
+    let left: i64 = st.amount - n.to_i64()
+    let next: marrow.StackHandle = if left > 0i64 {
+        marrow.StackHandle { key: st.key, amount: left, aux_val: st.aux_val }
+    } else {
+        marrow.stack_handle_empty()
+    }
+    let _set: bool = marrow.WorldWrite.set_player_slot(pid, slot, next)
+}
+
+/// The sound and sparks of a use.
+priv fn celebrate(dim: i32, x: i32, y: i32, z: i32, seed: u64) needs { marrow.WorldWrite } {
+    let at: marrow.Vec3d = marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64() + 0.685f64, z: z.to_f64() + 0.5f64 }
+    let pitch: f32 = 0.8f32 + (seed % 41u64).to_u32().to_f32() / 100.0f32
+    let flags: u16 = marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_BLOCKS, false) ?? 0u16
+    marrow.WorldWrite.play_sound(marrow.channel_hash("minecraft:item.totem.use"), 0u64, dim, at, 0.5f32, pitch, flags)
+    let none: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let _sparks: bool = marrow.WorldWrite.spawn_particle(dim, marrow.channel_hash("minecraft:lava"), at, none, 0.0f32, 100u32, 0u64, 0u32)
+}
